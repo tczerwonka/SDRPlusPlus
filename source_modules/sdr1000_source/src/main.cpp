@@ -70,7 +70,7 @@ namespace {
     constexpr uint8_t RFE_IC7_ATTN_BIT    = 0x10;
 
     constexpr double DDS_CLOCK_HZ = 200000000.0;
-    constexpr const char* DEFAULT_FW_PATH = "/home/timc/quisk/sdr1000/sdr1k_fx2.hex";
+    constexpr const char* DEFAULT_FW_PATH = "./sdr1k_fx2.hex";
 
     struct BandFilter {
         double lowHz;
@@ -137,6 +137,9 @@ public:
         if (config.conf.contains("digitalGainDb")) {
             digitalGainDb = config.conf["digitalGainDb"];
         }
+        if (config.conf.contains("dcBlock")) {
+            dcBlock = config.conf["dcBlock"];
+        }
         if (config.conf.contains("firmwarePath")) {
             firmwarePath = config.conf["firmwarePath"];
         }
@@ -186,6 +189,11 @@ private:
             flog::error("SDR1000SourceModule: Failed to open SDR-1000 USB interface");
             return;
         }
+
+        _this->dcPrevInI = 0.0f;
+        _this->dcPrevOutI = 0.0f;
+        _this->dcPrevInQ = 0.0f;
+        _this->dcPrevOutQ = 0.0f;
 
         _this->initHardwareState();
         _this->setDdsFrequency(_this->currentFreq);
@@ -285,6 +293,16 @@ private:
         if (SmGui::Checkbox(CONCAT("Swap I/Q##_sdr1k_iq_", _this->name), &_this->swapIQ)) {
             config.acquire();
             config.conf["swapIQ"] = _this->swapIQ;
+            config.release(true);
+        }
+
+        if (SmGui::Checkbox(CONCAT("DC Blocker##_sdr1k_dc_", _this->name), &_this->dcBlock)) {
+            _this->dcPrevInI = 0.0f;
+            _this->dcPrevOutI = 0.0f;
+            _this->dcPrevInQ = 0.0f;
+            _this->dcPrevOutQ = 0.0f;
+            config.acquire();
+            config.conf["dcBlock"] = _this->dcBlock;
             config.release(true);
         }
 
@@ -522,6 +540,7 @@ private:
         const unsigned int stride = _this->activeChannels;
         const unsigned int chOffset = (_this->channelPair == 1 && stride >= 4) ? 2 : 0;
         const float gain = std::pow(10.0f, _this->digitalGainDb / 20.0f);
+        constexpr float dcAlpha = 0.9995f;
         float maxI = 1e-7f;
         float maxQ = 1e-7f;
 
@@ -529,26 +548,23 @@ private:
             const int32_t* in32 = static_cast<const int32_t*>(inputBuffer);
             constexpr float scale = 1.0f / 2147483648.0f;
 
-            static int diagCounter = 0;
-            if (++diagCounter >= 100) {
-                diagCounter = 0;
-                std::string chPeaks;
-                for (unsigned int ch = 0; ch < stride; ch++) {
-                    float pk = 0.0f;
-                    for (unsigned int i = 0; i < nBufferFrames; i++) {
-                        float v = std::fabs(static_cast<float>(in32[i * stride + ch]) * scale);
-                        if (v > pk) pk = v;
-                    }
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "ch%u=%.1fdB ", ch, 20.0f * std::log10(pk + 1e-7f));
-                    chPeaks += buf;
-                }
-                flog::info("SDR1000SourceModule ICE1712 channels: {0}", chPeaks);
-            }
-
             for (unsigned int i = 0; i < nBufferFrames; i++) {
                 float iSample = static_cast<float>(in32[i * stride + chOffset]) * scale * gain;
                 float qSample = static_cast<float>(in32[i * stride + chOffset + 1]) * scale * gain;
+
+                if (_this->dcBlock) {
+                    float cleanI = iSample - _this->dcPrevInI + dcAlpha * _this->dcPrevOutI;
+                    _this->dcPrevInI = iSample;
+                    _this->dcPrevOutI = cleanI;
+
+                    float cleanQ = qSample - _this->dcPrevInQ + dcAlpha * _this->dcPrevOutQ;
+                    _this->dcPrevInQ = qSample;
+                    _this->dcPrevOutQ = cleanQ;
+
+                    iSample = cleanI;
+                    qSample = cleanQ;
+                }
+
                 float absI = std::fabs(iSample);
                 float absQ = std::fabs(qSample);
                 if (absI > maxI) maxI = absI;
@@ -567,6 +583,20 @@ private:
             for (unsigned int i = 0; i < nBufferFrames; i++) {
                 float iSample = in[i * 2] * gain;
                 float qSample = in[i * 2 + 1] * gain;
+
+                if (_this->dcBlock) {
+                    float cleanI = iSample - _this->dcPrevInI + dcAlpha * _this->dcPrevOutI;
+                    _this->dcPrevInI = iSample;
+                    _this->dcPrevOutI = cleanI;
+
+                    float cleanQ = qSample - _this->dcPrevInQ + dcAlpha * _this->dcPrevOutQ;
+                    _this->dcPrevInQ = qSample;
+                    _this->dcPrevOutQ = cleanQ;
+
+                    iSample = cleanI;
+                    qSample = cleanQ;
+                }
+
                 float absI = std::fabs(iSample);
                 float absQ = std::fabs(qSample);
                 if (absI > maxI) maxI = absI;
@@ -653,10 +683,15 @@ private:
     bool preampHigh = false;
     bool attenuatorOn = false;
     bool swapIQ = false;
+    bool dcBlock = true;
     int channelPair = 0;
-    float digitalGainDb = 20.0f;
+    float digitalGainDb = 0.0f;
     float peakIDb = -140.0f;
     float peakQDb = -140.0f;
+    float dcPrevInI = 0.0f;
+    float dcPrevOutI = 0.0f;
+    float dcPrevInQ = 0.0f;
+    float dcPrevOutQ = 0.0f;
     std::string activeBandName = "None";
 
     uint8_t ic1Shadow = IC1_MUTE_NOT_BIT | IC1_IDLE_MASK;
@@ -674,8 +709,9 @@ MOD_EXPORT void _INIT_() {
     def["preampHigh"] = false;
     def["attenuator"] = false;
     def["swapIQ"] = false;
+    def["dcBlock"] = true;
     def["channelPair"] = 0;
-    def["digitalGainDb"] = 20.0f;
+    def["digitalGainDb"] = 0.0f;
     def["firmwarePath"] = DEFAULT_FW_PATH;
     config.setPath(core::args["root"].s() + "/sdr1000_config.json");
     config.load(def);
