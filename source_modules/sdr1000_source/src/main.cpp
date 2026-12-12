@@ -12,6 +12,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -129,6 +131,12 @@ public:
         if (config.conf.contains("swapIQ")) {
             swapIQ = config.conf["swapIQ"];
         }
+        if (config.conf.contains("channelPair")) {
+            channelPair = config.conf["channelPair"];
+        }
+        if (config.conf.contains("digitalGainDb")) {
+            digitalGainDb = config.conf["digitalGainDb"];
+        }
         if (config.conf.contains("firmwarePath")) {
             firmwarePath = config.conf["firmwarePath"];
         }
@@ -201,6 +209,8 @@ private:
         // Mute RX while preserving RFE idle lines (0x24)
         _this->writeLatch(SDR1K_LATCH_BPF, IC1_IDLE_MASK);
         _this->closeUsb();
+        _this->peakIDb = -140.0f;
+        _this->peakQDb = -140.0f;
         flog::info("SDR1000SourceModule: Stopped");
     }
 
@@ -242,6 +252,18 @@ private:
 
         if (_this->running) { SmGui::EndDisabled(); }
 
+        if (SmGui::Combo(CONCAT("Input Pair##_sdr1k_pair_", _this->name), &_this->channelPair, "Ch 1/2\000Ch 3/4\000")) {
+            config.acquire();
+            config.conf["channelPair"] = _this->channelPair;
+            config.release(true);
+        }
+
+        if (SmGui::SliderFloat(CONCAT("IQ Gain (dB)##_sdr1k_gain_", _this->name), &_this->digitalGainDb, 0.0f, 40.0f, SmGui::FMT_STR_FLOAT_ONE_DECIMAL)) {
+            config.acquire();
+            config.conf["digitalGainDb"] = _this->digitalGainDb;
+            config.release(true);
+        }
+
         if (SmGui::Checkbox(CONCAT("Preamp Med/High##_sdr1k_pre_", _this->name), &_this->preampHigh)) {
             if (_this->running) {
                 _this->applyPreamp();
@@ -268,6 +290,10 @@ private:
 
         std::string bandLabel = "Active Band Filter: " + _this->activeBandName;
         SmGui::Text(bandLabel.c_str());
+
+        char iqDiag[64];
+        std::snprintf(iqDiag, sizeof(iqDiag), "Peak I: %.1f dBFS | Q: %.1f dBFS", _this->peakIDb, _this->peakQDb);
+        SmGui::Text(iqDiag);
     }
 
     // --- USB Control & Firmware Loading ---
@@ -451,7 +477,7 @@ private:
         srLoad(RFE_IC7, rfeIc7Shadow);
     }
 
-    // --- RtAudio Stereo I/Q Capture ---
+    // --- RtAudio Stereo / Multi-Channel I/Q Capture ---
 
     struct AudioDev {
         unsigned int id;
@@ -488,57 +514,111 @@ private:
         }
     }
 
-static int audioCallback(void* outputBuffer, void* inputBuffer, unsigned int nBufferFrames,
-                         double streamTime, RtAudioStreamStatus status, void* userData) {
-    SDR1000SourceModule* _this = (SDR1000SourceModule*)userData;
-    if (!_this->running || !inputBuffer) return 0;
+    static int audioCallback(void* outputBuffer, void* inputBuffer, unsigned int nBufferFrames,
+                             double streamTime, RtAudioStreamStatus status, void* userData) {
+        SDR1000SourceModule* _this = (SDR1000SourceModule*)userData;
+        if (!_this->running || !inputBuffer) return 0;
 
-    const float* in = static_cast<const float*>(inputBuffer);
-    const unsigned int stride = _this->activeChannels;
-    for (unsigned int i = 0; i < nBufferFrames; i++) {
-        float iSample = in[i * stride];
-        float qSample = in[i * stride + 1];
-        if (_this->swapIQ) {
-            _this->stream.writeBuf[i].re = qSample;
-            _this->stream.writeBuf[i].im = iSample;
+        const unsigned int stride = _this->activeChannels;
+        const unsigned int chOffset = (_this->channelPair == 1 && stride >= 4) ? 2 : 0;
+        const float gain = std::pow(10.0f, _this->digitalGainDb / 20.0f);
+        float maxI = 1e-7f;
+        float maxQ = 1e-7f;
+
+        if (stride > 2) {
+            const int32_t* in32 = static_cast<const int32_t*>(inputBuffer);
+            constexpr float scale = 1.0f / 2147483648.0f;
+
+            static int diagCounter = 0;
+            if (++diagCounter >= 100) {
+                diagCounter = 0;
+                std::string chPeaks;
+                for (unsigned int ch = 0; ch < stride; ch++) {
+                    float pk = 0.0f;
+                    for (unsigned int i = 0; i < nBufferFrames; i++) {
+                        float v = std::fabs(static_cast<float>(in32[i * stride + ch]) * scale);
+                        if (v > pk) pk = v;
+                    }
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "ch%u=%.1fdB ", ch, 20.0f * std::log10(pk + 1e-7f));
+                    chPeaks += buf;
+                }
+                flog::info("SDR1000SourceModule ICE1712 channels: {0}", chPeaks);
+            }
+
+            for (unsigned int i = 0; i < nBufferFrames; i++) {
+                float iSample = static_cast<float>(in32[i * stride + chOffset]) * scale * gain;
+                float qSample = static_cast<float>(in32[i * stride + chOffset + 1]) * scale * gain;
+                float absI = std::fabs(iSample);
+                float absQ = std::fabs(qSample);
+                if (absI > maxI) maxI = absI;
+                if (absQ > maxQ) maxQ = absQ;
+
+                if (_this->swapIQ) {
+                    _this->stream.writeBuf[i].re = qSample;
+                    _this->stream.writeBuf[i].im = iSample;
+                } else {
+                    _this->stream.writeBuf[i].re = iSample;
+                    _this->stream.writeBuf[i].im = qSample;
+                }
+            }
         } else {
-            _this->stream.writeBuf[i].re = iSample;
-            _this->stream.writeBuf[i].im = qSample;
+            const float* in = static_cast<const float*>(inputBuffer);
+            for (unsigned int i = 0; i < nBufferFrames; i++) {
+                float iSample = in[i * 2] * gain;
+                float qSample = in[i * 2 + 1] * gain;
+                float absI = std::fabs(iSample);
+                float absQ = std::fabs(qSample);
+                if (absI > maxI) maxI = absI;
+                if (absQ > maxQ) maxQ = absQ;
+
+                if (_this->swapIQ) {
+                    _this->stream.writeBuf[i].re = qSample;
+                    _this->stream.writeBuf[i].im = iSample;
+                } else {
+                    _this->stream.writeBuf[i].re = iSample;
+                    _this->stream.writeBuf[i].im = qSample;
+                }
+            }
         }
-    }
-    if (!_this->stream.swap(nBufferFrames)) {
-        return 1;
-    }
-    return 0;
-}
 
-bool startAudio() {
-    if (audioDevices.empty() || devId < 0 || devId >= (int)audioDevices.size()) {
-        return false;
-    }
-    RtAudio::DeviceInfo info = audio.getDeviceInfo(audioDevices[devId].id);
-    activeChannels = (info.inputChannels > 2) ? info.inputChannels : 2;
+        _this->peakIDb = 20.0f * std::log10(maxI);
+        _this->peakQDb = 20.0f * std::log10(maxQ);
 
-    RtAudio::StreamParameters params;
-    params.deviceId = audioDevices[devId].id;
-    params.nChannels = activeChannels;
-    params.firstChannel = 0;
+        if (!_this->stream.swap(nBufferFrames)) {
+            return 1;
+        }
+        return 0;
+    }
 
-    unsigned int bufferFrames = 1024;
-    RtAudioErrorType err = audio.openStream(nullptr, &params, RTAUDIO_FLOAT32, sampleRate, &bufferFrames, &audioCallback, this);
-    if (err != RTAUDIO_NO_ERROR) {
-        flog::error("SDR1000SourceModule: RtAudio openStream failed (ch={0}): {1}", activeChannels, audio.getErrorText());
-        return false;
+    bool startAudio() {
+        if (audioDevices.empty() || devId < 0 || devId >= (int)audioDevices.size()) {
+            return false;
+        }
+        RtAudio::DeviceInfo info = audio.getDeviceInfo(audioDevices[devId].id);
+        activeChannels = (info.inputChannels > 2) ? info.inputChannels : 2;
+
+        RtAudio::StreamParameters params;
+        params.deviceId = audioDevices[devId].id;
+        params.nChannels = activeChannels;
+        params.firstChannel = 0;
+
+        unsigned int bufferFrames = 1024;
+        RtAudioFormat fmt = (activeChannels > 2) ? RTAUDIO_SINT32 : RTAUDIO_FLOAT32;
+        RtAudioErrorType err = audio.openStream(nullptr, &params, fmt, sampleRate, &bufferFrames, &audioCallback, this);
+        if (err != RTAUDIO_NO_ERROR) {
+            flog::error("SDR1000SourceModule: RtAudio openStream failed (ch={0}): {1}", activeChannels, audio.getErrorText());
+            return false;
+        }
+        err = audio.startStream();
+        if (err != RTAUDIO_NO_ERROR) {
+            flog::error("SDR1000SourceModule: RtAudio startStream failed: {0}", audio.getErrorText());
+            audio.closeStream();
+            return false;
+        }
+        flog::info("SDR1000SourceModule: Opened '{0}' with {1} input channels @ {2} Hz", info.name, activeChannels, sampleRate);
+        return true;
     }
-    err = audio.startStream();
-    if (err != RTAUDIO_NO_ERROR) {
-        flog::error("SDR1000SourceModule: RtAudio startStream failed: {0}", audio.getErrorText());
-        audio.closeStream();
-        return false;
-    }
-    flog::info("SDR1000SourceModule: Opened '{0}' with {1} input channels @ {2} Hz", info.name, activeChannels, sampleRate);
-    return true;
-}
 
     void stopAudio() {
         if (audio.isStreamOpen()) {
@@ -573,6 +653,10 @@ bool startAudio() {
     bool preampHigh = false;
     bool attenuatorOn = false;
     bool swapIQ = false;
+    int channelPair = 0;
+    float digitalGainDb = 20.0f;
+    float peakIDb = -140.0f;
+    float peakQDb = -140.0f;
     std::string activeBandName = "None";
 
     uint8_t ic1Shadow = IC1_MUTE_NOT_BIT | IC1_IDLE_MASK;
@@ -590,6 +674,8 @@ MOD_EXPORT void _INIT_() {
     def["preampHigh"] = false;
     def["attenuator"] = false;
     def["swapIQ"] = false;
+    def["channelPair"] = 0;
+    def["digitalGainDb"] = 20.0f;
     def["firmwarePath"] = DEFAULT_FW_PATH;
     config.setPath(core::args["root"].s() + "/sdr1000_config.json");
     config.load(def);
